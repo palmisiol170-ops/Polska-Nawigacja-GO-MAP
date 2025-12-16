@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<title>GoMap – Nawigacja GPS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.css">
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine@latest/dist/leaflet-routing-machine.js"></script>
+
+<style>
+body{margin:0;font-family:Arial}
+#map{height:100vh}
+
+#panel{position:absolute;top:0;left:0;right:0;background:#1a73e8;padding:12px;z-index:3000}
+input,button{width:96%;padding:12px;margin:6px auto;display:block;font-size:18px;border-radius:10px;border:none}
+button{background:#0b57d0;color:white}
+
+#modes{display:flex;gap:8px;margin:8px}
+.mode{flex:1;background:#0b57d0;color:white;text-align:center;padding:10px;border-radius:12px;cursor:pointer;font-size:16px;opacity:.6}
+.mode.active{opacity:1;background:#ffffff;color:#1a73e8;font-weight:bold}
+
+#instruction{position:absolute;bottom:110px;left:50%;transform:translateX(-50%);background:#0f9d58;color:white;padding:14px 20px;font-size:22px;border-radius:18px;z-index:3000;display:none;text-align:center;max-width:90%}
+#fuel{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.75);color:white;padding:10px 16px;border-radius:14px;font-size:16px;z-index:3000;display:none}
+#distanceInfo{position:absolute;top:120px;left:50%;transform:translateX(-50%);background:#0f9d58;color:white;padding:10px 16px;border-radius:14px;font-size:18px;z-index:3000;display:none;text-align:center;min-width:180px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="panel">
+  <div id="modes">
+    <div class="mode active" data-mode="car">Samochód</div>
+    <div class="mode" data-mode="train">Pociąg</div>
+    <div class="mode" data-mode="foot">Pieszo</div>
+    <div class="mode" data-mode="bike">Rower</div>
+  </div>
+  <input id="from" placeholder="Skąd jedziesz (puste = GPS)">
+  <input id="to" placeholder="Dokąd jedziesz">
+  <button onclick="startNav()">Rozpocznij nawigację</button>
+</div>
+
+<div id="instruction"></div>
+<div id="fuel"></div>
+<div id="distanceInfo"></div>
+
+<script>
+// Mapa
+const map = L.map('map', {zoomControl:true}).setView([52.23,21.01], 13);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '© OpenStreetMap contributors',
+  subdomains: ['a','b','c'],
+  maxZoom: 19,
+  crossOrigin: true
+}).addTo(map);
+
+let routeControl, carMarker, steps=[], stepIndex=0, routeReady=false;
+let lastFuelCheck=0, gpsStarted=false;
+let currentMode='car';
+let currentRouteData=null;
+
+const icons={
+  car:'https://cdn-icons-png.flaticon.com/512/744/744465.png',
+  foot:'https://cdn-icons-png.flaticon.com/512/684/684908.png',
+  bike:'https://cdn-icons-png.flaticon.com/512/3063/3063822.png',
+  train:'https://cdn-icons-png.flaticon.com/512/61/61212.png'
+};
+
+// Głos po polsku
+function speak(t) {
+  let voices = speechSynthesis.getVoices();
+  let plVoice = voices.find(v => v.lang === 'pl-PL') || voices[0];
+  let s = new SpeechSynthesisUtterance(t);
+  s.voice = plVoice;
+  s.lang = 'pl-PL';
+  speechSynthesis.cancel();
+  speechSynthesis.speak(s);
+}
+
+// Geokodowanie
+async function geocode(q){
+  let r=await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}`, {headers:{'User-Agent':'GoMap/1.0'}});
+  let d=await r.json();
+  if(!d.length) throw 'Nie znaleziono lokalizacji';
+  return [parseFloat(d[0].lat), parseFloat(d[0].lon)];
+}
+
+// Tryb transportu
+const profiles={car:'car', foot:'foot', bike:'bike', train:'car'};
+document.querySelectorAll('.mode').forEach(b=>{
+  b.onclick=()=>{
+    document.querySelectorAll('.mode').forEach(x=>x.classList.remove('active'));
+    b.classList.add('active');
+    currentMode=b.dataset.mode;
+  };
+});
+
+// Start nawigacji
+async function startNav(){
+  document.getElementById('panel').style.display='none';
+  routeReady=false;
+  gpsStarted=false;
+
+  let from=document.getElementById('from').value;
+  let to=document.getElementById('to').value;
+  if(!to) return alert('Wpisz cel');
+
+  let start;
+  if(from){start=await geocode(from);}
+  else{
+    let p=await new Promise((res,rej)=>navigator.geolocation.getCurrentPosition(res,rej,{enableHighAccuracy:true}));
+    start=[p.coords.latitude,p.coords.longitude];
+  }
+  let end=await geocode(to);
+
+  if(routeControl) map.removeControl(routeControl);
+  if(carMarker) map.removeLayer(carMarker);
+
+  carMarker=L.marker(start,{icon:L.icon({iconUrl:icons[currentMode],iconSize:[40,40],iconAnchor:[20,20]})}).addTo(map);
+
+  speak('Nawigacja uruchomiona');
+
+  routeControl=L.Routing.control({
+    waypoints:[L.latLng(start), L.latLng(end)],
+    router:L.Routing.osrmv1({profile:profiles[currentMode]}),
+    addWaypoints:false, draggableWaypoints:false, show:false,
+    lineOptions:{styles:[{color:'#1a73e8', weight:6}]}
+  }).addTo(map);
+
+  routeControl.on('routesfound', e=>{
+    steps=e.routes[0].instructions;
+    stepIndex=0;
+    currentRouteData=e.routes[0];
+    routeReady=true;
+    showStep();
+    updateDistanceInfo(start);
+  });
+
+  navigator.geolocation.watchPosition(p=>{
+    if(!routeReady) return;
+    if(p.coords.accuracy > 50) return;
+
+    let lat=p.coords.latitude;
+    let lon=p.coords.longitude;
+    carMarker.setLatLng([lat,lon]);
+
+    if(!gpsStarted){map.setView([lat,lon],17); gpsStarted=true;}
+
+    map.panTo([lat+0.0008, lon], {animate:true});
+    updateStep([lat,lon]);
+    updateDistanceInfo([lat,lon]);
+
+    let now=Date.now();
+    if(now-lastFuelCheck>60000 && currentMode==='car'){findFuel(lat,lon); lastFuelCheck=now;}
+  }, ()=>alert('Brak GPS'), {enableHighAccuracy:true, maximumAge:2000, timeout:10000});
+}
+
+// Wyświetlanie kroku
+function showStep(){
+  if(stepIndex>=steps.length){
+    document.getElementById('instruction').innerText='Dotarłeś do celu';
+    speak('Dotarłeś do celu');
+    return;
+  }
+  let s=steps[stepIndex];
+  document.getElementById('instruction').style.display='block';
+  document.getElementById('instruction').innerText=s.text;
+  speak(s.text);
+}
+
+// Aktualizacja kroku
+function updateStep(pos){
+  let s=steps[stepIndex];
+  let d=map.distance(pos,s.latLng);
+  if(d<30){stepIndex++; showStep();}
+}
+
+// Odległość i czas do celu
+function updateDistanceInfo(pos){
+  if(!currentRouteData) return;
+  const latlng = L.latLng(pos[0], pos[1]);
+  let remaining = 0;
+  let duration = 0;
+  for(let i=stepIndex;i<steps.length;i++){
+    if(steps[i].latLng) remaining += map.distance(i===stepIndex?latlng:steps[i-1].latLng, steps[i].latLng);
+    if(steps[i].time) duration += steps[i].time;
+  }
+  if(currentRouteData.summary && currentRouteData.summary.totalTime && currentRouteData.summary.totalDistance){
+    // alternatywnie używamy summary
+    remaining = map.distance(latlng, currentRouteData.waypoints[1].latLng);
+    duration = currentRouteData.summary.totalTime/60; // w minutach
+  }
+
+  remaining = (remaining/1000).toFixed(1);
+  duration = Math.round(duration);
+
+  document.getElementById('distanceInfo').style.display='block';
+  document.getElementById('distanceInfo').innerText = `Pozostało: ${remaining} km, ok. ${duration} min`;
+}
+
+// Stacje paliw
+function findFuel(lat,lon){
+  fetch(`https://overpass-api.de/api/interpreter?data=[out:json];node(around:3000,${lat},${lon})[amenity=fuel];out;`)
+    .then(r=>r.json()).then(d=>{
+      if(d.elements.length){
+        document.getElementById('fuel').style.display='block';
+        document.getElementById('fuel').innerText='Stacja paliw: '+(d.elements[0].tags.name||'w pobliżu');
+      }
+    });
+}
+</script>
+</body>
+</html>
+
+
